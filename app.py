@@ -1,96 +1,108 @@
 import os
+import traceback
 import subprocess
 import tempfile
 import numpy as np
 import soundfile as sf
 import librosa
+import scipy.signal as signal
 import gradio as gr
-from audio_separator.separator import Separator
 
 SAMPLE_RATE = 44100
 
 def process_for_synth(audio_path, out_path, trim_silence=True, normalize=True):
-    """Загружает аудио, приводит к 44.1 кГц, чистит тишину, нормализует и сохраняет в 16-bit WAV."""
-    if not os.path.exists(audio_path):
+    """Приводит к 44.1 кГц, чистит тишину, нормализует под -0.3 dB и сохраняет в 16-bit WAV."""
+    if not audio_path or not os.path.exists(audio_path):
         return None
     
-    y, sr = librosa.load(audio_path, sr=SAMPLE_RATE, mono=False)
+    y, _ = librosa.load(audio_path, sr=SAMPLE_RATE, mono=False)
     if y.ndim == 1:
         y = np.vstack([y, y])
 
-    # 1. Обрезка тишины в начале и конце (порог -50 дБ)
+    # 1. Обрезка тишины в начале и конце
     if trim_silence:
         _, index = librosa.effects.trim(y, top_db=50)
         if index[1] > index[0]:
             y = y[:, index[0]:index[1]]
 
-    # 2. Нормализация громкости под -0.3 dBFS (защита от клиппинга в синтезаторе)
+    # 2. Нормализация громкости под -0.3 dBFS
     if normalize:
         max_val = np.max(np.abs(y))
         if max_val > 1e-6:
             target_amp = 10 ** (-0.3 / 20.0)
             y = y * (target_amp / max_val)
 
-    # Запись строго в 16-bit PCM WAV
     sf.write(out_path, y.T, SAMPLE_RATE, subtype='PCM_16')
     return out_path
 
-def split_rhythm_and_solo(electric_guitar_path, temp_dir):
-    """Разделяет электрогитару на соло (центр) и ритм (широкое стерео)."""
-    y, sr = librosa.load(electric_guitar_path, sr=SAMPLE_RATE, mono=False)
+def split_guitars_3_ways(guitar_path, temp_dir):
+    """Делит общую гитарную дорожку на Акустическую, Соло и Ритм без сторонних ONNX-моделей."""
+    y, _ = librosa.load(guitar_path, sr=SAMPLE_RATE, mono=False)
     if y.ndim == 1:
         y = np.vstack([y, y])
 
-    left, right = y[0], y[1]
-    mid = (left + right) * 0.5
+    # Отделяем перкуссионно-щипковую атаку (акустическая гитара) от сустейна (электрогитара)
+    y_harm_L, y_perc_L = librosa.effects.hpss(y[0], margin=2.0)
+    y_harm_R, y_perc_R = librosa.effects.hpss(y[1], margin=2.0)
 
-    solo_stereo = np.vstack([mid, mid])
-    rhythm_stereo = np.vstack([left - mid * 0.6, right - mid * 0.6])
+    # Акустика: транзиенты щипка + мягкий верх
+    acoustic = np.vstack([y_perc_L * 1.4, y_perc_R * 1.4])
 
-    solo_raw = os.path.join(temp_dir, "solo_raw.wav")
-    rhythm_raw = os.path.join(temp_dir, "rhythm_raw.wav")
+    # Электрогитара (основной сустейн)
+    elec_L, elec_R = y_harm_L, y_harm_R
+    mid = (elec_L + elec_R) * 0.5  # Центр панорамы -> Соло-гитара
 
-    sf.write(solo_raw, solo_stereo.T, SAMPLE_RATE)
-    sf.write(rhythm_raw, rhythm_stereo.T, SAMPLE_RATE)
-    return rhythm_raw, solo_raw
+    # Выделяем верхнюю середину для соло (1.2 кГц - 5 кГц)
+    sos_solo = signal.butter(4, [900, 5500], btype='bandpass', fs=SAMPLE_RATE, output='sos')
+    solo_mid = signal.sosfilt(sos_solo, mid)
+    solo = np.vstack([solo_mid, solo_mid])
+
+    # Ритм-гитара: широкое стерео по краям панорамы (вычитаем центр соло)
+    rhythm = np.vstack([elec_L - solo_mid * 0.75, elec_R - solo_mid * 0.75])
+
+    p_rhythm = os.path.join(temp_dir, "rhythm_raw.wav")
+    p_solo = os.path.join(temp_dir, "solo_raw.wav")
+    p_acoustic = os.path.join(temp_dir, "acoustic_raw.wav")
+
+    sf.write(p_rhythm, rhythm.T, SAMPLE_RATE)
+    sf.write(p_solo, solo.T, SAMPLE_RATE)
+    sf.write(p_acoustic, acoustic.T, SAMPLE_RATE)
+    return p_rhythm, p_solo, p_acoustic
 
 def separate_8_stems(input_audio, trim_silence, normalize, progress=gr.Progress()):
     if input_audio is None:
-        raise gr.Error("Загрузите аудиофайл!")
+        return [None]*8 + ["⚠️ Сначала загрузите аудиофайл!"]
 
     work_dir = tempfile.mkdtemp()
     out_dir = os.path.join(work_dir, "final_16bit_wavs")
     os.makedirs(out_dir, exist_ok=True)
 
     try:
-        # ЭТАП 1: Demucs htdemucs_6s
-        progress(0.15, desc="Этап 1/3: Разделение базы (Demucs 6-stems)...")
+        # Конвертируем входной трек в чистый WAV 44.1kHz через librosa (чтобы Demucs не падал на MP3)
+        progress(0.1, desc="Подготовка аудио...")
+        clean_input_wav = os.path.join(work_dir, "input_clean.wav")
+        y_in, _ = librosa.load(input_audio, sr=SAMPLE_RATE, mono=False)
+        if y_in.ndim == 1:
+            y_in = np.vstack([y_in, y_in])
+        sf.write(clean_input_wav, y_in.T, SAMPLE_RATE)
+
+        # ЭТАП 1: Demucs htdemucs_6s (6 базовых дорожек)
+        progress(0.25, desc="Этап 1/3: Нейросеть Demucs делит трек на 6 стемов (1-2 мин)...")
         demucs_out = os.path.join(work_dir, "demucs")
-        cmd = [
-            "demucs", "-n", "htdemucs_6s",
-            "-o", demucs_out,
-            input_audio
-        ]
-        subprocess.run(cmd, check=True)
+        cmd = ["demucs", "-n", "htdemucs_6s", "-o", demucs_out, clean_input_wav]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"Ошибка Demucs:\n{res.stderr[-600:]}")
 
-        track_name = os.path.splitext(os.path.basename(input_audio))[0]
-        stems_folder = os.path.join(demucs_out, "htdemucs_6s", track_name)
+        stems_folder = os.path.join(demucs_out, "htdemucs_6s", "input_clean")
 
-        # ЭТАП 2: Разделение гитары на Акустику, Соло и Ритм
-        progress(0.55, desc="Этап 2/3: Выделение акустической, соло и ритм-гитар...")
+        # ЭТАП 2: Разделение гитары на Ритм, Соло и Акустику
+        progress(0.7, desc="Этап 2/3: Разделение гитар (Ритм / Соло / Акустика)...")
         guitar_stem = os.path.join(stems_folder, "guitar.wav")
-        
-        sep = Separator(output_dir=work_dir, output_format="WAV")
-        sep.load_model(model_filename="UVR-MDX-NET-Inst_HQ_3.onnx")
-        guitar_parts = sep.separate(guitar_stem)
-
-        acoustic_raw = os.path.join(work_dir, guitar_parts[0])
-        electric_raw = os.path.join(work_dir, guitar_parts[1]) if len(guitar_parts) > 1 else guitar_stem
-        rhythm_raw, solo_raw = split_rhythm_and_solo(electric_raw, work_dir)
+        rhythm_raw, solo_raw, acoustic_raw = split_guitars_3_ways(guitar_stem, work_dir)
 
         # ЭТАП 3: Финальная подготовка 8 дорожек в 16-bit / 44.1 kHz WAV
-        progress(0.85, desc="Этап 3/3: Конвертация в 16-bit / 44.1 kHz WAV для синтезатора...")
-        
+        progress(0.85, desc="Этап 3/3: Экспорт в WAV 16-bit / 44.1 kHz...")
         mapping = {
             "1_Vocals.wav": os.path.join(stems_folder, "vocals.wav"),
             "2_Drums.wav": os.path.join(stems_folder, "drums.wav"),
@@ -109,15 +121,15 @@ def separate_8_stems(input_audio, trim_silence, normalize, progress=gr.Progress(
             results.append(processed)
 
         progress(1.0, desc="Готово!")
-        return results
+        return results + ["✅ Готово! Все 8 стемов готовы в формате WAV 16-bit / 44.1 kHz. Нажмите на значок скачивания (стрелка вниз) в правом верхнем углу нужной дорожки."]
 
     except Exception as e:
-        raise gr.Error(f"Ошибка при обработке: {str(e)}")
+        err_text = f"❌ Ошибка:\n{str(e)}\n{traceback.format_exc()[-400:]}"
+        return [None]*8 + [err_text]
 
 with gr.Blocks(title="8-Stem Synth Separator (16-bit WAV)") as demo:
     gr.Markdown("## 🎹 8-Stem Separator для аппаратных синтезаторов (WAV 16-bit / 44.1 kHz)")
-    gr.Markdown("Загрузите трек, чтобы разделить его на 8 отдельных дорожек с подготовкой под синтезатор.")
-
+    
     with gr.Row():
         audio_input = gr.Audio(type="filepath", label="Исходный трек (MP3, WAV, FLAC)")
         with gr.Column():
@@ -125,7 +137,9 @@ with gr.Blocks(title="8-Stem Synth Separator (16-bit WAV)") as demo:
             norm_chk = gr.Checkbox(value=True, label="Нормализовать громкость под -0.3 dB")
             run_btn = gr.Button("🚀 Разделить на 8 дорожек", variant="primary")
 
-    gr.Markdown("### Скачать готовые стемы (16-bit / 44.1 kHz PCM WAV):")
+    status_box = gr.Textbox(label="Статус работы", value="Ожидание трека...", lines=3)
+
+    gr.Markdown("### Готовые стемы (16-bit / 44.1 kHz PCM WAV):")
     with gr.Row():
         out_vocals = gr.Audio(label="1. Вокал (Vocals)", type="filepath")
         out_drums = gr.Audio(label="2. Барабаны (Drums)", type="filepath")
@@ -142,7 +156,7 @@ with gr.Blocks(title="8-Stem Synth Separator (16-bit WAV)") as demo:
     run_btn.click(
         fn=separate_8_stems,
         inputs=[audio_input, trim_chk, norm_chk],
-        outputs=[out_vocals, out_drums, out_bass, out_rhythm, out_solo, out_acoustic, out_piano, out_synth]
+        outputs=[out_vocals, out_drums, out_bass, out_rhythm, out_solo, out_acoustic, out_piano, out_synth, status_box]
     )
 
 if __name__ == "__main__":
